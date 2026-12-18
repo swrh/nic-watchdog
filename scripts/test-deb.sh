@@ -51,10 +51,16 @@ command -v nic-watchdog >/dev/null 2>&1 || fail "nic-watchdog not found on PATH 
 echo "==> Running functional smoke test"
 nic-watchdog --help >/dev/null || fail "nic-watchdog --help failed"
 
-# Verify systemd service unit file is present
-if [[ ! -f /lib/systemd/system/nic-watchdog.service && ! -f /usr/lib/systemd/system/nic-watchdog.service ]]; then
+# Verify systemd service unit file is present and loads /etc/default/nic-watchdog
+unit_path=""
+if [[ -f /lib/systemd/system/nic-watchdog.service ]]; then
+  unit_path="/lib/systemd/system/nic-watchdog.service"
+elif [[ -f /usr/lib/systemd/system/nic-watchdog.service ]]; then
+  unit_path="/usr/lib/systemd/system/nic-watchdog.service"
+else
   fail "nic-watchdog.service not found in /lib/systemd/system or /usr/lib/systemd/system"
 fi
+grep -q '^EnvironmentFile=-/etc/default/nic-watchdog$' "$unit_path" || fail "EnvironmentFile missing from $unit_path"
 
 dpkg -s nic-watchdog | grep -q "^Status: install ok installed" || fail "dpkg status for nic-watchdog is not 'install ok installed'"
 

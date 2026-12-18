@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import signal
 import subprocess
@@ -26,14 +27,20 @@ def _handle_signal(signum: int, frame) -> None:
     _shutdown = True
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--iface", default="enp6s0", help="Network interface to monitor (default: %(default)s)")
     parser.add_argument(
         "--gateway",
         default=None,
-        help="Gateway IP to ping. Default: auto-detected from `ip route show default`, "
-        "falling back to nothing if detection fails (in which case this flag becomes required).",
+        help="Gateway IP to ping. Default: auto-detected dynamically from `ip route show default`, "
+        "caching the last known gateway across DHCP lease drops.",
+    )
+    parser.add_argument(
+        "--driver",
+        default=None,
+        help="Kernel module to reload on hard reset. Default: auto-detected from sysfs for --iface "
+        "(falling back to r8169).",
     )
     parser.add_argument("--interval", type=float, default=15, help="Seconds between checks (default: %(default)s)")
     parser.add_argument(
@@ -43,18 +50,24 @@ def parse_args() -> argparse.Namespace:
         help="Consecutive failed checks before escalating (default: %(default)s)",
     )
     parser.add_argument(
+        "--recovery-timeout",
+        type=float,
+        default=20,
+        help="Seconds to poll for gateway reachability after a reset before escalating (default: %(default)s)",
+    )
+    parser.add_argument(
         "--cooldown",
         type=float,
         default=900,
         help="Seconds to back off after a remediation attempt before escalating again (default: %(default)s)",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def detect_default_gateway() -> str | None:
+def _query_default_route(cmd: list[str]) -> str | None:
     try:
         out = subprocess.run(
-            ["ip", "route", "show", "default"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=5,
@@ -66,8 +79,26 @@ def detect_default_gateway() -> str | None:
     return match.group(1) if match else None
 
 
-def read_tx_packets(iface: str) -> int | None:
-    path = f"/sys/class/net/{iface}/statistics/tx_packets"
+def detect_default_gateway(iface: str | None = None) -> str | None:
+    if iface:
+        gw = _query_default_route(["ip", "route", "show", "default", "dev", iface])
+        if gw:
+            return gw
+    return _query_default_route(["ip", "route", "show", "default"])
+
+
+def detect_driver(iface: str, fallback: str = "r8169") -> str:
+    driver_link = f"/sys/class/net/{iface}/device/driver"
+    try:
+        target = os.readlink(driver_link)
+    except OSError:
+        return fallback
+    name = os.path.basename(target.rstrip("/"))
+    return name or fallback
+
+
+def read_stat_counter(iface: str, counter: str) -> int | None:
+    path = f"/sys/class/net/{iface}/statistics/{counter}"
     try:
         with open(path) as f:
             return int(f.read().strip())
@@ -75,115 +106,246 @@ def read_tx_packets(iface: str) -> int | None:
         return None
 
 
-def probe_reachable(gateway: str) -> bool:
-    result = subprocess.run(
-        ["ping", "-c", "3", "-W", "2", gateway],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def read_tx_packets(iface: str) -> int | None:
+    return read_stat_counter(iface, "tx_packets")
+
+
+def read_rx_packets(iface: str) -> int | None:
+    return read_stat_counter(iface, "rx_packets")
+
+
+def _format_counter_delta(start: int | None, end: int | None) -> str:
+    if start is None or end is None:
+        return "n/a"
+    return f"{start}->{end} ({end - start:+d})"
+
+
+def probe_reachable(
+    gateway: str,
+    iface: str | None = None,
+    count: int = 3,
+    timeout: int = 2,
+) -> bool:
+    cmd = ["ping"]
+    if iface:
+        cmd.extend(["-I", iface])
+    cmd.extend(["-c", str(count), "-W", str(timeout), gateway])
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
     return result.returncode == 0
+
+
+def wait_for_recovery(
+    iface: str,
+    fixed_gateway: str | None,
+    last_gateway: str | None,
+    timeout: float,
+    poll_interval: float = 2.0,
+) -> tuple[bool, str | None]:
+    deadline = time.monotonic() + max(0.0, timeout)
+    gw = fixed_gateway or last_gateway
+    while not _shutdown:
+        detected = fixed_gateway or detect_default_gateway(iface)
+        if detected:
+            gw = detected
+        if gw and probe_reachable(gw, iface=iface, count=1, timeout=1):
+            return True, gw
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        _sleep_interruptible(min(poll_interval, remaining))
+    return False, gw
 
 
 def soft_reset(iface: str) -> None:
     log.warning("Attempting soft reset of %s (ip link down/up)", iface)
     subprocess.run(["ip", "link", "set", iface, "down"], check=False)
-    time.sleep(2)
+    _sleep_interruptible(2)
     subprocess.run(["ip", "link", "set", iface, "up"], check=False)
-    time.sleep(3)
+    _sleep_interruptible(1)
 
 
-def hard_reset() -> None:
-    log.warning("Attempting hard reset (modprobe -r r8169 && modprobe r8169)")
-    subprocess.run(["modprobe", "-r", "r8169"], check=False)
-    time.sleep(2)
-    subprocess.run(["modprobe", "r8169"], check=False)
-    time.sleep(3)
+def hard_reset(driver: str) -> None:
+    log.warning("Attempting hard reset (modprobe -r %s && modprobe %s)", driver, driver)
+    subprocess.run(["modprobe", "-r", driver], check=False)
+    _sleep_interruptible(2)
+    subprocess.run(["modprobe", driver], check=False)
+    _sleep_interruptible(1)
 
 
-def remediate(iface: str, gateway: str) -> None:
+def remediate(
+    iface: str,
+    fixed_gateway: str | None,
+    last_gateway: str | None,
+    recovery_timeout: float = 20.0,
+    explicit_driver: str | None = None,
+) -> str | None:
+    driver = explicit_driver or detect_driver(iface)
+
+    t0 = time.monotonic()
     soft_reset(iface)
-    if probe_reachable(gateway):
-        log.warning("Recovered after soft reset of %s", iface)
+    recovered, gw = wait_for_recovery(iface, fixed_gateway, last_gateway, recovery_timeout)
+    if recovered:
+        log.warning(
+            "Recovered after soft reset of %s in %.1fs (gateway=%s)",
+            iface,
+            time.monotonic() - t0,
+            gw,
+        )
+        return gw
+
+    t1 = time.monotonic()
+    hard_reset(driver)
+    recovered, gw = wait_for_recovery(iface, fixed_gateway, gw or last_gateway, recovery_timeout)
+    if recovered:
+        log.warning(
+            "Recovered after hard reset of %s in %.1fs (gateway=%s)",
+            driver,
+            time.monotonic() - t1,
+            gw,
+        )
+    else:
+        log.error(
+            "Still unreachable after soft reset (%s) and hard reset (%s); will retry after cooldown",
+            iface,
+            driver,
+        )
+    return gw
+
+
+def run_check_cycle(
+    args: argparse.Namespace,
+    state: dict[str, int | str | None],
+) -> None:
+    """Execute one watchdog check iteration, mutating `state` in place."""
+    if state["fail_count"] == 0:
+        state["window_tx_start"] = read_tx_packets(args.iface)
+        state["window_rx_start"] = read_rx_packets(args.iface)
+
+    current_gw = args.gateway or detect_default_gateway(args.iface)
+    if current_gw:
+        if state["last_gateway"] != current_gw:
+            log.info("Detected default gateway %s for %s", current_gw, args.iface)
+        state["last_gateway"] = current_gw
+
+    probe_gw = current_gw or state["last_gateway"]
+    assert probe_gw is None or isinstance(probe_gw, str)
+
+    reachable = bool(probe_gw) and probe_reachable(probe_gw, iface=args.iface)
+
+    if reachable:
+        fail_count = int(state["fail_count"] or 0)
+        if fail_count:
+            log.info(
+                "Gateway %s reachable again via %s after %d failed check(s)",
+                probe_gw,
+                args.iface,
+                fail_count,
+            )
+        state["fail_count"] = 0
+        state["window_tx_start"] = None
+        state["window_rx_start"] = None
+        log.debug("Check OK: %s -> %s reachable", args.iface, probe_gw)
+        _sleep_interruptible(args.interval)
         return
 
-    hard_reset()
-    if probe_reachable(gateway):
-        log.warning("Recovered after hard reset of r8169")
+    fail_count = int(state["fail_count"] or 0) + 1
+    state["fail_count"] = fail_count
+    if probe_gw:
+        log.warning(
+            "Check failed (%d/%d): %s -> %s unreachable",
+            fail_count,
+            args.fail_threshold,
+            args.iface,
+            probe_gw,
+        )
     else:
-        log.error("Still unreachable after soft and hard reset; will retry after cooldown")
+        log.warning(
+            "Check failed (%d/%d): %s has no default gateway",
+            fail_count,
+            args.fail_threshold,
+            args.iface,
+        )
+
+    if fail_count >= args.fail_threshold:
+        tx_end = read_tx_packets(args.iface)
+        rx_end = read_rx_packets(args.iface)
+        tx_start = state["window_tx_start"]
+        rx_start = state["window_rx_start"]
+        assert tx_start is None or isinstance(tx_start, int)
+        assert rx_start is None or isinstance(rx_start, int)
+
+        log.error(
+            "Gateway %s unreachable via %s for %d consecutive check(s) "
+            "(tx_packets=%s, rx_packets=%s); escalating remediation.",
+            probe_gw or "<none>",
+            args.iface,
+            fail_count,
+            _format_counter_delta(tx_start, tx_end),
+            _format_counter_delta(rx_start, rx_end),
+        )
+        new_gw = remediate(
+            args.iface,
+            args.gateway,
+            probe_gw,
+            recovery_timeout=args.recovery_timeout,
+            explicit_driver=args.driver,
+        )
+        if new_gw:
+            state["last_gateway"] = new_gw
+
+        state["fail_count"] = 0
+        state["window_tx_start"] = None
+        state["window_rx_start"] = None
+        log.info("Entering cooldown of %ss before further escalation", args.cooldown)
+        _sleep_interruptible(args.cooldown)
+        return
+
+    _sleep_interruptible(args.interval)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    global _shutdown
+    _shutdown = False
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         stream=sys.stdout,
     )
-    args = parse_args()
+    args = parse_args(argv)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    gateway = args.gateway or detect_default_gateway()
-    if not gateway:
-        log.error("No gateway specified and auto-detection failed; pass --gateway")
-        return 1
+    initial_gateway = args.gateway or detect_default_gateway(args.iface)
     log.info(
-        "Starting nic-watchdog: iface=%s gateway=%s interval=%ss fail-threshold=%d cooldown=%ss",
+        "Starting nic-watchdog: iface=%s gateway=%s driver=%s interval=%ss "
+        "fail-threshold=%d recovery-timeout=%ss cooldown=%ss",
         args.iface,
-        gateway,
+        initial_gateway or "<auto>",
+        args.driver or detect_driver(args.iface),
         args.interval,
         args.fail_threshold,
+        args.recovery_timeout,
         args.cooldown,
     )
 
-    fail_count = 0
+    state: dict[str, int | str | None] = {
+        "fail_count": 0,
+        "last_gateway": initial_gateway,
+        "window_tx_start": None,
+        "window_rx_start": None,
+    }
 
     while not _shutdown:
-        tx_before = read_tx_packets(args.iface)
-        reachable = probe_reachable(gateway)
-        tx_after = read_tx_packets(args.iface)
-
-        if reachable:
-            if fail_count:
-                log.info("Gateway reachable again after %d failed check(s)", fail_count)
-            fail_count = 0
-            log.debug("Check OK: %s -> %s reachable", args.iface, gateway)
-        else:
-            fail_count += 1
-            log.warning(
-                "Check failed (%d/%d): %s -> %s unreachable",
-                fail_count,
-                args.fail_threshold,
-                args.iface,
-                gateway,
-            )
-
-            if fail_count >= args.fail_threshold:
-                tx_advanced = (
-                    tx_before is not None and tx_after is not None and tx_after > tx_before
-                )
-                if tx_advanced:
-                    log.warning(
-                        "tx_packets advanced during failed probe (%s -> %s); "
-                        "NIC is transmitting, outage looks upstream. Skipping remediation.",
-                        tx_before,
-                        tx_after,
-                    )
-                else:
-                    log.error(
-                        "tx_packets did not advance during failed probe (%s); "
-                        "treating as local NIC wedge, escalating.",
-                        tx_before,
-                    )
-                    remediate(args.iface, gateway)
-
-                fail_count = 0
-                log.info("Entering cooldown of %ss before further escalation", args.cooldown)
-                _sleep_interruptible(args.cooldown)
-                continue
-
-        _sleep_interruptible(args.interval)
+        run_check_cycle(args, state)
 
     log.info("Received shutdown signal, exiting")
     return 0

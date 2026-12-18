@@ -8,11 +8,17 @@ reloads the driver.
 
 `nic_watchdog.py` runs as a persistent daemon that:
 
-1. Periodically pings the default gateway to check reachability.
-2. On repeated failures, checks whether `tx_packets` is still advancing.
-   If it is, the NIC is fine and the outage is upstream — no action taken.
-   If it isn't, this is the wedge signature: escalate to `ip link down/up`,
-   and if that doesn't recover it, `modprobe -r r8169 && modprobe r8169`.
+1. Dynamically discovers the default gateway on the monitored interface (caching
+   the last known gateway across DHCP lease drops) and periodically pings it bound
+   to `--iface` (`ping -I <iface>`).
+2. On repeated failures (`--fail-threshold`, including when no default route/DHCP
+   lease exists), logs `tx_packets` and `rx_packets` deltas across the failure
+   window for diagnostics and always escalates remediation:
+   - First, a soft reset (`ip link set <iface> down/up`), polling up to
+     `--recovery-timeout` seconds for link + DHCP + gateway reachability.
+   - If still unreachable, a hard reset (`modprobe -r <driver> && modprobe <driver>`,
+     auto-detected from `/sys/class/net/<iface>/device/driver` with fallback to
+     `r8169`), again polling up to `--recovery-timeout` seconds.
 3. Backs off for a cooldown period after any remediation attempt to avoid
    a remediation storm.
 
@@ -71,10 +77,19 @@ nic-watchdog --help
 ```
 
 - `--iface` (default `enp6s0`)
-- `--gateway` (default: auto-detected from `ip route show default`)
+- `--gateway` (default: auto-detected dynamically from `ip route show default`, cached across DHCP drops)
+- `--driver` kernel module to reload on hard reset (default: auto-detected from sysfs, fallback `r8169`)
 - `--interval` seconds between checks (default `15`)
 - `--fail-threshold` consecutive failed checks before escalating (default `4`, ~1 min)
+- `--recovery-timeout` seconds to poll for reachability after a reset (default `20`)
 - `--cooldown` seconds to back off after a remediation attempt (default `900`)
+
+When running under systemd, optional CLI flags can be configured in
+`/etc/default/nic-watchdog`:
+
+```sh
+NIC_WATCHDOG_ARGS="--iface enp6s0 --interval 15"
+```
 
 Logs go to stdout at INFO level (DEBUG for successful checks), so under
 systemd they land in `journalctl -u nic-watchdog`.

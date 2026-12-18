@@ -1,10 +1,11 @@
 [Unit]
-Description=NIC watchdog (r8169 silent-hang recovery) for enp6s0
+Description=NIC watchdog (silent-hang recovery)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/nic-watchdog
+EnvironmentFile=-/etc/default/nic-watchdog
+ExecStart=/usr/bin/nic-watchdog $NIC_WATCHDOG_ARGS
 Restart=always
 RestartSec=10
 
